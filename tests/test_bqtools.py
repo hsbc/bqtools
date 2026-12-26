@@ -16,6 +16,7 @@ import logging
 import pprint
 import sys
 import unittest
+from unittest import mock
 
 import google.auth.exceptions
 import pytz
@@ -5475,6 +5476,639 @@ SELECT * from unnest(@array_name)"""
                 location="US",
             ):
                 dict(row)
+
+
+class TestAuthorisedAndLinkedDatasets(unittest.TestCase):
+    def setUp(self):
+        # Ensure thread-local BigQuery clients do not leak between tests
+        bqtools.DefaultBQSyncDriver.threadLocal.__dict__.clear()
+
+    def tearDown(self):
+        bqtools.DefaultBQSyncDriver.threadLocal.__dict__.clear()
+
+    @staticmethod
+    def _make_dataset(
+        project,
+        dataset_id,
+        location="US",
+        access=None,
+        dataset_type=None,
+        linked_source=None,
+        linked_metadata=None,
+    ):
+        api_repr = {
+            "datasetReference": {
+                "projectId": project,
+                "datasetId": dataset_id,
+            },
+            "location": location,
+            "labels": {},
+        }
+        if access is not None:
+            api_repr["access"] = access
+        if dataset_type is not None:
+            api_repr["type"] = dataset_type
+        if linked_source is not None:
+            api_repr["linkedDatasetSource"] = {"sourceDataset": linked_source}
+        if linked_metadata is not None:
+            api_repr["linkedDatasetMetadata"] = linked_metadata
+        return bigquery.Dataset.from_api_repr(api_repr)
+
+    @staticmethod
+    def _make_mock_client(datasets_by_key):
+        def _client_factory(project=None, _http=None):
+            client = mock.MagicMock()
+            client.project = project
+            client.dataset.side_effect = lambda ds_id: bigquery.DatasetReference(
+                project, ds_id
+            )
+
+            def _get_dataset(ds_ref):
+                key = (ds_ref.project, ds_ref.dataset_id)
+                if key not in datasets_by_key:
+                    raise exceptions.NotFound("Dataset not found: {}".format(key))
+                return datasets_by_key[key]
+
+            client.get_dataset.side_effect = _get_dataset
+            return client
+
+        return _client_factory
+
+    def test_is_linked_dataset_and_source(self):
+        standard_ds = self._make_dataset("proj", "std_ds", dataset_type="DEFAULT")
+        self.assertFalse(bqtools.is_linked_dataset(standard_ds))
+        self.assertIsNone(bqtools.get_linked_dataset_source(standard_ds))
+        self.assertFalse(bqtools.is_linked_dataset(None))
+        self.assertIsNone(bqtools.get_linked_dataset_source(None))
+
+        linked_ds = self._make_dataset(
+            "sub-proj",
+            "linked_ds",
+            dataset_type="LINKED",
+            linked_source={"projectId": "pub-proj", "datasetId": "pub_ds"},
+            linked_metadata={"linkState": "LINKED"},
+        )
+        self.assertTrue(bqtools.is_linked_dataset(linked_ds))
+        source = bqtools.get_linked_dataset_source(linked_ds)
+        self.assertEqual(source, {"projectId": "pub-proj", "datasetId": "pub_ds"})
+        # Mutating returned source dict must not mutate underlying dataset properties
+        source["projectId"] = "mutated"
+        self.assertEqual(
+            bqtools.get_linked_dataset_source(linked_ds),
+            {"projectId": "pub-proj", "datasetId": "pub_ds"},
+        )
+
+        unlinked_meta_ds = self._make_dataset(
+            "sub-proj",
+            "unlinked_ds",
+            linked_metadata={"linkState": "UNLINKED"},
+        )
+        self.assertTrue(bqtools.is_linked_dataset(unlinked_meta_ds))
+        self.assertIsNone(bqtools.get_linked_dataset_source(unlinked_meta_ds))
+
+    def test_copy_access_authorised_views_routines_datasets(self):
+        src_access = [
+            {"role": "OWNER", "userByEmail": "owner@example.com"},
+            {
+                "view": {
+                    "projectId": "src-proj",
+                    "datasetId": "src_ds",
+                    "tableId": "v1",
+                }
+            },
+            {
+                "view": {
+                    "projectId": "ext-proj",
+                    "datasetId": "ext_ds",
+                    "tableId": "ext_v",
+                }
+            },
+            {
+                "routine": {
+                    "projectId": "src-proj",
+                    "datasetId": "src_ds",
+                    "routineId": "fn1",
+                }
+            },
+            {
+                "routine": {
+                    "projectId": "ext-proj",
+                    "datasetId": "ext_ds",
+                    "routineId": "ext_fn",
+                }
+            },
+            {
+                "dataset": {
+                    "dataset": {"projectId": "src-proj", "datasetId": "src_ds"},
+                    "targetTypes": ["VIEWS"],
+                }
+            },
+            {
+                "dataset": {
+                    "dataset": {"projectId": "ext-proj", "datasetId": "ext_ds"},
+                    "targetTypes": ["VIEWS"],
+                }
+            },
+        ]
+        src_ds = self._make_dataset("src-proj", "src_ds", access=src_access)
+        dst_ds = self._make_dataset("dst-proj", "dst_ds", access=[])
+        datasets = {
+            ("src-proj", "src_ds"): src_ds,
+            ("dst-proj", "dst_ds"): dst_ds,
+        }
+
+        with mock.patch.object(
+            bqtools.bigquery,
+            "Client",
+            side_effect=self._make_mock_client(datasets),
+        ):
+            driver = bqtools.DefaultBQSyncDriver(
+                "src-proj", "src_ds", "dst_ds", dstproject="dst-proj"
+            )
+            driver.copy_access_to_destination()
+
+            driver.destination_client.update_dataset.assert_called_once()
+            updated_ds, fields = driver.destination_client.update_dataset.call_args[0]
+            self.assertIn("access_entries", fields)
+
+            entries = updated_ds.access_entries
+            self.assertEqual(len(entries), 7)
+
+            self.assertEqual(entries[0].role, "OWNER")
+            self.assertEqual(entries[0].entity_type, "userByEmail")
+
+            self.assertIsNone(entries[1].role)
+            self.assertEqual(entries[1].entity_type, "view")
+            self.assertEqual(
+                entries[1].entity_id,
+                {"projectId": "dst-proj", "datasetId": "dst_ds", "tableId": "v1"},
+            )
+
+            self.assertEqual(entries[2].entity_type, "view")
+            self.assertEqual(
+                entries[2].entity_id,
+                {"projectId": "ext-proj", "datasetId": "ext_ds", "tableId": "ext_v"},
+            )
+
+            self.assertIsNone(entries[3].role)
+            self.assertEqual(entries[3].entity_type, "routine")
+            self.assertEqual(
+                entries[3].entity_id,
+                {"projectId": "dst-proj", "datasetId": "dst_ds", "routineId": "fn1"},
+            )
+
+            self.assertEqual(entries[4].entity_type, "routine")
+            self.assertEqual(
+                entries[4].entity_id,
+                {"projectId": "ext-proj", "datasetId": "ext_ds", "routineId": "ext_fn"},
+            )
+
+            self.assertIsNone(entries[5].role)
+            self.assertEqual(entries[5].entity_type, "dataset")
+            self.assertEqual(
+                entries[5].entity_id,
+                {
+                    "dataset": {"projectId": "dst-proj", "datasetId": "dst_ds"},
+                    "targetTypes": ["VIEWS"],
+                },
+            )
+
+            self.assertEqual(entries[6].entity_type, "dataset")
+            self.assertEqual(
+                entries[6].entity_id,
+                {
+                    "dataset": {"projectId": "ext-proj", "datasetId": "ext_ds"},
+                    "targetTypes": ["VIEWS"],
+                },
+            )
+
+            # Verify source dataset access entries were not mutated in place
+            self.assertEqual(
+                src_ds.access_entries[1].entity_id["projectId"], "src-proj"
+            )
+            self.assertEqual(
+                src_ds.access_entries[3].entity_id["projectId"], "src-proj"
+            )
+            self.assertEqual(
+                src_ds.access_entries[5].entity_id["dataset"]["projectId"], "src-proj"
+            )
+
+    def test_copy_access_respects_copy_types(self):
+        src_access = [
+            {"role": "READER", "groupByEmail": "readers@example.com"},
+            {
+                "view": {
+                    "projectId": "src-proj",
+                    "datasetId": "src_ds",
+                    "tableId": "v1",
+                }
+            },
+            {
+                "routine": {
+                    "projectId": "src-proj",
+                    "datasetId": "src_ds",
+                    "routineId": "fn1",
+                }
+            },
+            {
+                "dataset": {
+                    "dataset": {"projectId": "src-proj", "datasetId": "src_ds"},
+                    "targetTypes": ["VIEWS"],
+                }
+            },
+        ]
+
+        # VIEW enabled, ROUTINE disabled -> routine skipped, view & dataset kept
+        src_ds = self._make_dataset("src-proj", "src_ds", access=src_access)
+        dst_ds = self._make_dataset("dst-proj", "dst_ds", access=[])
+        datasets = {("src-proj", "src_ds"): src_ds, ("dst-proj", "dst_ds"): dst_ds}
+
+        with mock.patch.object(
+            bqtools.bigquery,
+            "Client",
+            side_effect=self._make_mock_client(datasets),
+        ):
+            driver = bqtools.DefaultBQSyncDriver(
+                "src-proj",
+                "src_ds",
+                "dst_ds",
+                dstproject="dst-proj",
+                copy_types=["TABLE", "VIEW"],
+            )
+            driver.copy_access_to_destination()
+            updated_ds = driver.destination_client.update_dataset.call_args[0][0]
+            types = [e.entity_type for e in updated_ds.access_entries]
+            self.assertEqual(types, ["groupByEmail", "view", "dataset"])
+
+        # ROUTINE enabled, VIEW disabled -> view skipped, routine & dataset kept
+        bqtools.DefaultBQSyncDriver.threadLocal.__dict__.clear()
+        dst_ds2 = self._make_dataset("dst-proj", "dst_ds", access=[])
+        datasets2 = {("src-proj", "src_ds"): src_ds, ("dst-proj", "dst_ds"): dst_ds2}
+
+        with mock.patch.object(
+            bqtools.bigquery,
+            "Client",
+            side_effect=self._make_mock_client(datasets2),
+        ):
+            driver2 = bqtools.DefaultBQSyncDriver(
+                "src-proj",
+                "src_ds",
+                "dst_ds",
+                dstproject="dst-proj",
+                copy_types=["TABLE", "ROUTINE"],
+            )
+            driver2.copy_access_to_destination()
+            updated_ds2 = driver2.destination_client.update_dataset.call_args[0][0]
+            types2 = [e.entity_type for e in updated_ds2.access_entries]
+            self.assertEqual(types2, ["groupByEmail", "routine", "dataset"])
+
+    def test_copy_access_preserves_unknown_roleless_entry(self):
+        src_ds = self._make_dataset("src-proj", "src_ds", access=[])
+        src_ds.access_entries = [
+            bigquery.AccessEntry(None, "futureEntity", {"id": "abc"})
+        ]
+        dst_ds = self._make_dataset("dst-proj", "dst_ds", access=[])
+        datasets = {("src-proj", "src_ds"): src_ds, ("dst-proj", "dst_ds"): dst_ds}
+
+        with mock.patch.object(
+            bqtools.bigquery,
+            "Client",
+            side_effect=self._make_mock_client(datasets),
+        ):
+            driver = bqtools.DefaultBQSyncDriver(
+                "src-proj", "src_ds", "dst_ds", dstproject="dst-proj"
+            )
+            mock_logger = mock.MagicMock()
+            driver.logger = mock_logger
+            driver.copy_access_to_destination()
+
+            mock_logger.warning.assert_called_once()
+            updated_ds = driver.destination_client.update_dataset.call_args[0][0]
+            self.assertEqual(len(updated_ds.access_entries), 1)
+            self.assertEqual(updated_ds.access_entries[0].entity_type, "futureEntity")
+            self.assertEqual(updated_ds.access_entries[0].entity_id, {"id": "abc"})
+
+    def test_multi_coordinator_remaps_cross_dataset_and_ref_access(self):
+        datasets = {
+            ("p1", "ds_data"): self._make_dataset("p1", "ds_data"),
+            ("p2", "ds_data_dst"): self._make_dataset("p2", "ds_data_dst"),
+            ("p1", "ds_views"): self._make_dataset("p1", "ds_views"),
+            ("p2", "ds_views_dst"): self._make_dataset("p2", "ds_views_dst"),
+            # Chained pair to ensure no double remapping
+            ("p1", "ds_a"): self._make_dataset("p1", "ds_a"),
+            ("p1", "ds_b"): self._make_dataset("p1", "ds_b"),
+            ("p1", "ds_c"): self._make_dataset("p1", "ds_c"),
+        }
+
+        with mock.patch.object(
+            bqtools.bigquery,
+            "Client",
+            side_effect=self._make_mock_client(datasets),
+        ):
+            coord = bqtools.MultiBQSyncCoordinator(
+                ["p1.ds_data", "p1.ds_views", "p1.ds_a", "p1.ds_b"],
+                ["p2.ds_data_dst", "p2.ds_views_dst", "p1.ds_b", "p1.ds_c"],
+                src_ref_project_datasets=["ref_src.ref_ds"],
+                dst_ref_project_datasets=["ref_dst.ref_ds_eu"],
+            )
+
+            # Cross-dataset view, routine, and authorised dataset
+            v = coord.create_access_view(
+                {"projectId": "p1", "datasetId": "ds_views", "tableId": "v1"}
+            )
+            self.assertEqual(v.entity_type, "view")
+            self.assertEqual(
+                v.entity_id,
+                {"projectId": "p2", "datasetId": "ds_views_dst", "tableId": "v1"},
+            )
+
+            r = coord.create_access_routine(
+                {"projectId": "p1", "datasetId": "ds_views", "routineId": "r1"}
+            )
+            self.assertEqual(r.entity_type, "routine")
+            self.assertEqual(
+                r.entity_id,
+                {"projectId": "p2", "datasetId": "ds_views_dst", "routineId": "r1"},
+            )
+
+            d = coord.create_access_dataset(
+                {
+                    "dataset": {"projectId": "p1", "datasetId": "ds_views"},
+                    "targetTypes": ["VIEWS"],
+                }
+            )
+            self.assertEqual(d.entity_type, "dataset")
+            self.assertEqual(
+                d.entity_id,
+                {
+                    "dataset": {"projectId": "p2", "datasetId": "ds_views_dst"},
+                    "targetTypes": ["VIEWS"],
+                },
+            )
+
+            # Referenced dataset remapping (src_ref_project_datasets -> dst_ref_project_datasets)
+            ref_v = coord.create_access_view(
+                {"projectId": "ref_src", "datasetId": "ref_ds", "tableId": "v_ref"}
+            )
+            self.assertEqual(
+                ref_v.entity_id,
+                {
+                    "projectId": "ref_dst",
+                    "datasetId": "ref_ds_eu",
+                    "tableId": "v_ref",
+                },
+            )
+
+            ref_r = coord.create_access_routine(
+                {"projectId": "ref_src", "datasetId": "ref_ds", "routineId": "r_ref"}
+            )
+            self.assertEqual(
+                ref_r.entity_id,
+                {
+                    "projectId": "ref_dst",
+                    "datasetId": "ref_ds_eu",
+                    "routineId": "r_ref",
+                },
+            )
+
+            ref_d = coord.create_access_dataset(
+                {
+                    "dataset": {"projectId": "ref_src", "datasetId": "ref_ds"},
+                    "targetTypes": ["VIEWS"],
+                }
+            )
+            self.assertEqual(
+                ref_d.entity_id,
+                {
+                    "dataset": {"projectId": "ref_dst", "datasetId": "ref_ds_eu"},
+                    "targetTypes": ["VIEWS"],
+                },
+            )
+
+            # Chained mapping p1.ds_a -> p1.ds_b must NOT double-remap to p1.ds_c
+            chained_r = coord.create_access_routine(
+                {"projectId": "p1", "datasetId": "ds_a", "routineId": "fn_a"}
+            )
+            self.assertEqual(
+                chained_r.entity_id,
+                {"projectId": "p1", "datasetId": "ds_b", "routineId": "fn_a"},
+            )
+            chained_d = coord.create_access_dataset(
+                {
+                    "dataset": {"projectId": "p1", "datasetId": "ds_a"},
+                    "targetTypes": ["VIEWS"],
+                }
+            )
+            self.assertEqual(
+                chained_d.entity_id["dataset"],
+                {"projectId": "p1", "datasetId": "ds_b"},
+            )
+
+    def test_linked_destination_dataset_skipped_gracefully(self):
+        src_ds = self._make_dataset("src-proj", "src_ds", location="US")
+        dst_ds = self._make_dataset(
+            "dst-proj",
+            "linked_dst",
+            location="EU",
+            dataset_type="LINKED",
+            linked_source={"projectId": "pub-proj", "datasetId": "pub_ds"},
+        )
+        datasets = {
+            ("src-proj", "src_ds"): src_ds,
+            ("dst-proj", "linked_dst"): dst_ds,
+        }
+
+        with mock.patch.object(
+            bqtools.bigquery,
+            "Client",
+            side_effect=self._make_mock_client(datasets),
+        ), mock.patch.object(bqtools, "run_query") as mock_run_query:
+            # Cross-region without buckets should still construct cleanly since skipped
+            driver = bqtools.DefaultBQSyncDriver(
+                "src-proj",
+                "src_ds",
+                "linked_dst",
+                dstproject="dst-proj",
+                skip_linked_datasets=False,
+            )
+            self.assertTrue(driver.is_destination_linked_dataset)
+            self.assertFalse(driver.is_source_linked_dataset)
+            self.assertTrue(driver.should_skip_linked_dataset)
+            self.assertEqual(
+                driver.destination_linked_dataset_source,
+                {"projectId": "pub-proj", "datasetId": "pub_ds"},
+            )
+
+            mock_logger = mock.MagicMock()
+            driver.logger = mock_logger
+
+            bqtools.sync_bq_datset(driver)
+            mock_run_query.assert_not_called()
+            self.assertIsNotNone(driver.start_time)
+            self.assertIsNotNone(driver.end_time)
+            self.assertTrue(
+                any(
+                    "read-only" in str(call)
+                    for call in mock_logger.warning.call_args_list
+                )
+            )
+
+            driver.copy_access_to_destination()
+            driver.destination_client.update_dataset.assert_not_called()
+
+    def test_linked_source_dataset_skip_and_opt_in(self):
+        linked_src = self._make_dataset(
+            "src-proj",
+            "linked_src",
+            location="US",
+            dataset_type="LINKED",
+            linked_source={"projectId": "pub-proj", "datasetId": "pub_ds"},
+            access=[{"role": "OWNER", "userByEmail": "owner@example.com"}],
+        )
+        dst_ds = self._make_dataset("dst-proj", "dst_ds", location="US", access=[])
+        datasets = {
+            ("src-proj", "linked_src"): linked_src,
+            ("dst-proj", "dst_ds"): dst_ds,
+        }
+
+        # Default skip_linked_datasets=True skips sync and access copy
+        with mock.patch.object(
+            bqtools.bigquery,
+            "Client",
+            side_effect=self._make_mock_client(datasets),
+        ), mock.patch.object(bqtools, "run_query") as mock_run_query:
+            coord = bqtools.MultiBQSyncCoordinator(
+                ["src-proj.linked_src"],
+                ["dst-proj.dst_ds"],
+            )
+            mock_logger = mock.MagicMock()
+            coord.logger = mock_logger
+            coord.sync()
+            mock_run_query.assert_not_called()
+            self.assertTrue(
+                any(
+                    "pub-proj.pub_ds" in str(call)
+                    for call in mock_logger.warning.call_args_list
+                )
+            )
+
+        # Opt-in skip_linked_datasets=False proceeds with sync and access copy
+        bqtools.DefaultBQSyncDriver.threadLocal.__dict__.clear()
+        with mock.patch.object(
+            bqtools.bigquery,
+            "Client",
+            side_effect=self._make_mock_client(datasets),
+        ), mock.patch.object(
+            bqtools, "run_query", side_effect=lambda *args, **kwargs: iter([])
+        ) as mock_run_query:
+            driver = bqtools.DefaultBQSyncDriver(
+                "src-proj",
+                "linked_src",
+                "dst_ds",
+                dstproject="dst-proj",
+                copy_types=["TABLE"],
+                skip_linked_datasets=False,
+            )
+            self.assertTrue(driver.is_source_linked_dataset)
+            self.assertFalse(driver.should_skip_linked_dataset)
+
+            bqtools.sync_bq_datset(driver)
+            self.assertGreater(mock_run_query.call_count, 0)
+
+            driver.copy_access_to_destination()
+            driver.destination_client.update_dataset.assert_called_once()
+
+    def test_view_compiler_authorised_datasets_and_routines(self):
+        compiler = bqtools.ViewCompiler()
+        compiler.add_auth_view(
+            "data-proj",
+            "data_ds",
+            {"projectId": "view-proj", "datasetId": "view_ds", "tableId": "v1"},
+        )
+        compiler.add_auth_view(
+            "data-proj",
+            "data_ds",
+            {"projectId": "view-proj", "datasetId": "view_ds", "tableId": "v2"},
+        )
+
+        existing_entries = [
+            bigquery.AccessEntry("OWNER", "userByEmail", "owner@example.com"),
+            bigquery.AccessEntry(
+                None,
+                "view",
+                {
+                    "projectId": "view-proj",
+                    "datasetId": "view_ds",
+                    "tableId": "stale_v",
+                },
+            ),
+            bigquery.AccessEntry(
+                None,
+                "routine",
+                {
+                    "projectId": "view-proj",
+                    "datasetId": "view_ds",
+                    "routineId": "auth_fn",
+                },
+            ),
+            bigquery.AccessEntry(
+                None,
+                "dataset",
+                {
+                    "dataset": {"projectId": "view-proj", "datasetId": "view_ds"},
+                    "targetTypes": ["VIEWS"],
+                },
+            ),
+            bigquery.AccessEntry(
+                None,
+                "dataset",
+                {
+                    "dataset": {"projectId": "other-proj", "datasetId": "other_ds"},
+                    "targetTypes": ["VIEWS"],
+                },
+            ),
+        ]
+
+        # Default mode preserves authorised routines and authorised datasets
+        view_mode_entries = compiler.update_authorised_view_access(
+            "data-proj", "data_ds", existing_entries
+        )
+        view_ids = [
+            e.entity_id["tableId"]
+            for e in view_mode_entries
+            if e.entity_type == "view"
+        ]
+        self.assertEqual(sorted(view_ids), ["v1", "v2"])
+        self.assertEqual(
+            len([e for e in view_mode_entries if e.entity_type == "routine"]), 1
+        )
+        self.assertEqual(
+            len([e for e in view_mode_entries if e.entity_type == "dataset"]), 2
+        )
+
+        # Authorised dataset mode emits one dataset entry per managed view dataset
+        # and deduplicates existing managed VIEWS dataset & view entries
+        ds_mode_entries = compiler.update_authorised_view_access(
+            "data-proj",
+            "data_ds",
+            existing_entries,
+            use_authorised_datasets=True,
+        )
+        self.assertEqual(
+            len([e for e in ds_mode_entries if e.entity_type == "view"]), 0
+        )
+        self.assertEqual(
+            len([e for e in ds_mode_entries if e.entity_type == "routine"]), 1
+        )
+        ds_entries = [e for e in ds_mode_entries if e.entity_type == "dataset"]
+        self.assertEqual(len(ds_entries), 2)
+        ds_refs = sorted(
+            (e.entity_id["dataset"]["projectId"], e.entity_id["dataset"]["datasetId"])
+            for e in ds_entries
+        )
+        self.assertEqual(
+            ds_refs, [("other-proj", "other_ds"), ("view-proj", "view_ds")]
+        )
 
 
 def main(argv):
