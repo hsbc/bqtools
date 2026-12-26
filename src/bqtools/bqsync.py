@@ -201,6 +201,14 @@ If across region policy tags are not copied if a mapping is provided and the map
 This list and the dst_policy_tags MUST be the same length.""",
 )
 
+flags.DEFINE_bool(
+    "skip_linked_datasets",
+    True,
+    """Default is True; linked datasets (for example Analytics Hub subscriptions) are
+skipped with a warning rather than copied. Destination linked datasets are always
+skipped because they are read-only.""",
+)
+
 
 def main(argv):
     del argv  # Unused.
@@ -349,6 +357,7 @@ def main(argv):
         query_cmek=FLAGS.query_cmek,
         src_policy_tags=FLAGS.src_policy_tags,
         dst_policy_tags=FLAGS.dst_policy_tags,
+        skip_linked_datasets=FLAGS.skip_linked_datasets,
     )
 
     multi_bq_copy.logger = logging

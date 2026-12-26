@@ -22,7 +22,8 @@ basic usage is as follows
     --analysis_project=project3 \
     --query_cmek=None \
     --src_policy_tags= \
-    --dst_policy_tags=
+    --dst_policy_tags= \
+    --skip_linked_datasets=True
  
 Arguments
 
@@ -92,6 +93,10 @@ and dst_policy_tags MUST be the same length. If no mapping is provided policy ta
 *dst_policy_tags* - A comma separated list of destination policy tags this is used with the src_policy_tags argument to map
 policy tags across regions the first source policy tag maps to the first destination policy tags and so on. The src_policy_tags
 and dst_policy_tags MUST be the same length. If no mapping is provided policy tags are stripped.
+
+*skip_linked_datasets* - Default is True. When enabled, linked source datasets (such as Analytics Hub subscriptions) are
+skipped with a warning instead of being synced. Destination linked datasets are always skipped because linked datasets
+are read-only.
  
 bqsync attempts to optimise synchronisation by comparing row numbers, bytes and last modified times for non
 partitioned tables. 

@@ -410,6 +410,7 @@ class DefaultBQSyncDriver(object):
         query_cmek: Optional[List[str]] = None,
         src_policy_tags: Optional[List[str]] = [],
         dst_policy_tags: Optional[List[str]] = [],
+        skip_linked_datasets: bool = True,
     ) -> None:
         """
         Constructor for base copy driver all other drivers should inherit from this
@@ -465,6 +466,7 @@ class DefaultBQSyncDriver(object):
         self.__logger = logging
         self.__check_depth = check_depth
         self.__copy_access = copy_access
+        self.__skip_linked_datasets = skip_linked_datasets
         self.__table_view_filter = table_view_filter
         self.__table_or_views_to_exclude = table_or_views_to_exclude
         self.__re_table_view_filter = []
@@ -502,6 +504,14 @@ class DefaultBQSyncDriver(object):
         # if cross region buckets need to exist to support copy and they need to be in same region
         source_dataset_impl = self.source_dataset_impl
         destination_dataset_impl = self.destination_dataset_impl
+        self._source_is_linked = is_linked_dataset(source_dataset_impl)
+        self._destination_is_linked = is_linked_dataset(destination_dataset_impl)
+        self._source_linked_dataset_source = get_linked_dataset_source(
+            source_dataset_impl
+        )
+        self._destination_linked_dataset_source = get_linked_dataset_source(
+            destination_dataset_impl
+        )
         if query_cmek is None:
             query_cmek = []
             if destination_dataset_impl.default_encryption_configuration is not None:
@@ -531,7 +541,7 @@ class DefaultBQSyncDriver(object):
         self._dst_policy_tags = dst_policy_tags
 
         # if not same region where are the buckets for copying
-        if not self.same_region:
+        if not self.same_region and not self.should_skip_linked_dataset:
             assert srcbucket is not None, (
                 "Being asked to copy datasets across region but no "
                 "source bucket is defined these must be in same region "
@@ -824,7 +834,7 @@ class DefaultBQSyncDriver(object):
     def sync_time_seconds(self):
         if self.__start_time is None:
             return None
-        return (self.__end_time - self.__start_time).seconds
+        return (self.end_time - self.__start_time).total_seconds()
 
     def start_sync(self) -> None:
         self.__start_time = datetime.utcnow()
@@ -1029,6 +1039,32 @@ class DefaultBQSyncDriver(object):
     @property
     def same_region(self) -> bool:
         return self._same_region
+
+    @property
+    def is_source_linked_dataset(self) -> bool:
+        return self._source_is_linked
+
+    @property
+    def is_destination_linked_dataset(self) -> bool:
+        return self._destination_is_linked
+
+    @property
+    def source_linked_dataset_source(self) -> Optional[dict]:
+        return self._source_linked_dataset_source
+
+    @property
+    def destination_linked_dataset_source(self) -> Optional[dict]:
+        return self._destination_linked_dataset_source
+
+    @property
+    def skip_linked_datasets(self) -> bool:
+        return self.__skip_linked_datasets
+
+    @property
+    def should_skip_linked_dataset(self) -> bool:
+        return self._destination_is_linked or (
+            self._source_is_linked and self.__skip_linked_datasets
+        )
 
     @property
     def source_dataset_impl(self) -> Dataset:
@@ -1518,15 +1554,48 @@ WHERE ({})""".format(
             dst_dataset = self.destination_client.get_dataset(
                 self.destination_client.dataset(self.destination_dataset)
             )
+            if is_linked_dataset(dst_dataset):
+                self.logger.warning(
+                    "Destination dataset {}.{} is a linked dataset (read-only); "
+                    "skipping access and metadata update".format(
+                        self.destination_project, self.destination_dataset
+                    )
+                )
+                return
+            if is_linked_dataset(src_dataset) and self.skip_linked_datasets:
+                self.logger.warning(
+                    "Source dataset {}.{} is a linked dataset; "
+                    "skipping access and metadata copy".format(
+                        self.source_project, self.source_dataset
+                    )
+                )
+                return
             access_entries = src_dataset.access_entries
             dst_access_entries = []
             for access in access_entries:
                 newaccess = access
                 if access.role is None:
-                    # if not copying views these will fail
-                    if "VIEW" not in self.copy_types:
-                        continue
-                    newaccess = self.create_access_view(access.entity_id)
+                    if access.entity_type == "view":
+                        # if not copying views these will fail
+                        if "VIEW" not in self.copy_types:
+                            continue
+                        newaccess = self.create_access_view(access.entity_id)
+                    elif access.entity_type == "routine":
+                        # if not copying routines these will fail
+                        if "ROUTINE" not in self.copy_types:
+                            continue
+                        newaccess = self.create_access_routine(access.entity_id)
+                    elif access.entity_type == "dataset":
+                        newaccess = self.create_access_dataset(access.entity_id)
+                    else:
+                        self.logger.warning(
+                            "Unsupported access entry type '{}' with no role on {}.{}; "
+                            "preserving as-is".format(
+                                access.entity_type,
+                                self.source_project,
+                                self.source_dataset,
+                            )
+                        )
                 dst_access_entries.append(newaccess)
             dst_dataset.access_entries = dst_access_entries
 
@@ -1595,16 +1664,16 @@ WHERE ({})""".format(
 
             try:
                 self.destination_client.update_dataset(dst_dataset, fields)
-            except exceptions.Forbidden:
+            except exceptions.Forbidden as e:
                 self.logger.error(
-                    "Unable to det permission on {}.{} dataset as Forbidden".format(
-                        self.destination_project, self.destination_dataset
+                    "Unable to set permission on {}.{} dataset as Forbidden: {}".format(
+                        self.destination_project, self.destination_dataset, e
                     )
                 )
-            except exceptions.BadRequest:
+            except exceptions.BadRequest as e:
                 self.logger.error(
-                    "Unable to det permission on {}.{} dataset as BadRequest".format(
-                        self.destination_project, self.destination_dataset
+                    "Unable to set permission on {}.{} dataset as BadRequest: {}".format(
+                        self.destination_project, self.destination_dataset, e
                     )
                 )
 
@@ -1620,14 +1689,65 @@ WHERE ({})""".format(
         ...     'tableId': 'my_table'
         ... }
         """
+        new_entity_id = copy.deepcopy(entity_id)
         if (
-            entity_id["projectId"] == self.source_project
-            and entity_id["datasetId"] == self.source_dataset
+            new_entity_id["projectId"] == self.source_project
+            and new_entity_id["datasetId"] == self.source_dataset
         ):
-            entity_id["projectId"] = self.destination_project
-            entity_id["datasetId"] = self.destination_dataset
+            new_entity_id["projectId"] = self.destination_project
+            new_entity_id["datasetId"] = self.destination_dataset
 
-        return bigquery.AccessEntry(None, "view", entity_id)
+        return bigquery.AccessEntry(None, "view", new_entity_id)
+
+    def create_access_routine(self, entity_id):
+        """
+        Convert an old authorised routine
+        to a new one i.e. change project id and dataset id
+
+        :param entity_id:
+        :return: a routine AccessEntry {
+        ...     'projectId': 'my-project',
+        ...     'datasetId': 'my_dataset',
+        ...     'routineId': 'my_routine'
+        ... }
+        """
+        new_entity_id = copy.deepcopy(entity_id)
+        if (
+            new_entity_id["projectId"] == self.source_project
+            and new_entity_id["datasetId"] == self.source_dataset
+        ):
+            new_entity_id["projectId"] = self.destination_project
+            new_entity_id["datasetId"] = self.destination_dataset
+
+        return bigquery.AccessEntry(None, "routine", new_entity_id)
+
+    def create_access_dataset(self, entity_id):
+        """
+        Convert an old authorised dataset
+        to a new one i.e. change project id and dataset id
+
+        :param entity_id:
+        :return: a dataset AccessEntry {
+        ...     'dataset': {
+        ...         'projectId': 'my-project',
+        ...         'datasetId': 'my_dataset'
+        ...     },
+        ...     'targetTypes': ['VIEWS']
+        ... }
+        """
+        new_entity_id = copy.deepcopy(entity_id)
+        dataset_ref = (
+            new_entity_id.get("dataset") if isinstance(new_entity_id, dict) else None
+        )
+        if (
+            isinstance(dataset_ref, dict)
+            and dataset_ref.get("projectId") == self.source_project
+            and dataset_ref.get("datasetId") == self.source_dataset
+        ):
+            dataset_ref["projectId"] = self.destination_project
+            dataset_ref["datasetId"] = self.destination_dataset
+
+        return bigquery.AccessEntry(None, "dataset", new_entity_id)
 
     @property
     def logger(self):
@@ -1893,6 +2013,82 @@ def dataset_exists(client: Client, dataset_reference: DatasetReference) -> bool:
         return True
     except NotFound:
         return False
+
+
+def is_linked_dataset(dataset: Optional[Dataset]) -> bool:
+    """Return True if the given BigQuery Dataset is a linked dataset.
+
+    Works across google-cloud-bigquery versions by checking both the underlying
+    REST API properties dict (``type == "LINKED"``, ``linkedDatasetSource``,
+    ``linkedDatasetMetadata``) and attribute names if exposed by the client.
+
+    Args:
+        dataset (Optional[google.cloud.bigquery.dataset.Dataset]):
+            A BigQuery Dataset instance.
+
+    Returns:
+        bool: ``True`` if the dataset is a linked dataset, ``False`` otherwise.
+    """
+    if dataset is None:
+        return False
+    properties = getattr(dataset, "_properties", None)
+    if isinstance(properties, dict):
+        if properties.get("type") == "LINKED":
+            return True
+        if properties.get("linkedDatasetSource") is not None:
+            return True
+        if properties.get("linkedDatasetMetadata") is not None:
+            return True
+    if getattr(dataset, "type", None) == "LINKED":
+        return True
+    if getattr(dataset, "linked_dataset_source", None) is not None:
+        return True
+    return False
+
+
+def get_linked_dataset_source(dataset: Optional[Dataset]) -> Optional[dict]:
+    """Return the sourceDataset reference dict for a linked dataset, or None.
+
+    Args:
+        dataset (Optional[google.cloud.bigquery.dataset.Dataset]):
+            A BigQuery Dataset instance.
+
+    Returns:
+        Optional[dict]: A dict with ``projectId`` and ``datasetId`` for the
+            source dataset if available, otherwise ``None``.
+    """
+    if dataset is None:
+        return None
+    properties = getattr(dataset, "_properties", None)
+    if isinstance(properties, dict):
+        linked_source = properties.get("linkedDatasetSource")
+        if isinstance(linked_source, dict):
+            source_dataset = linked_source.get("sourceDataset")
+            if isinstance(source_dataset, dict):
+                return copy.deepcopy(source_dataset)
+    linked_source = getattr(dataset, "linked_dataset_source", None)
+    if linked_source is not None:
+        if isinstance(linked_source, dict):
+            source_dataset = linked_source.get("sourceDataset")
+            if isinstance(source_dataset, dict):
+                return copy.deepcopy(source_dataset)
+        source_dataset = getattr(linked_source, "source_dataset", None)
+        if source_dataset is not None:
+            if hasattr(source_dataset, "to_api_repr"):
+                return source_dataset.to_api_repr()
+            if isinstance(source_dataset, dict):
+                return copy.deepcopy(source_dataset)
+    return None
+
+
+def _format_linked_dataset_source(linked_source: Optional[dict]) -> str:
+    """Format linked dataset source reference for log messages."""
+    if isinstance(linked_source, dict):
+        src_project = linked_source.get("projectId")
+        src_dataset = linked_source.get("datasetId")
+        if src_project and src_dataset:
+            return " (linked source: {}.{})".format(src_project, src_dataset)
+    return ""
 
 
 def table_exists(client, table_reference):
@@ -3275,7 +3471,13 @@ class ViewCompiler(object):
         for dataset in self._add_auth_view.get(project, {}):
             yield dataset
 
-    def update_authorised_view_access(self, project, dataset, current_access_entries):
+    def update_authorised_view_access(
+        self,
+        project,
+        dataset,
+        current_access_entries,
+        use_authorised_datasets: bool = False,
+    ):
         if project in self._add_auth_view:
             if dataset in self._add_auth_view[project]:
                 expected_auth_view_access = self._add_auth_view[project][dataset]
@@ -3295,9 +3497,24 @@ class ViewCompiler(object):
                         managed_by_view_compiler[access["projectId"]][
                             access["datasetId"]
                         ] = True
-                    new_access_entries.append(
-                        bigquery.dataset.AccessEntry(None, "view", access)
-                    )
+                        if use_authorised_datasets:
+                            new_access_entries.append(
+                                bigquery.dataset.AccessEntry(
+                                    None,
+                                    "dataset",
+                                    {
+                                        "dataset": {
+                                            "projectId": access["projectId"],
+                                            "datasetId": access["datasetId"],
+                                        },
+                                        "targetTypes": ["VIEWS"],
+                                    },
+                                )
+                            )
+                    if not use_authorised_datasets:
+                        new_access_entries.append(
+                            bigquery.dataset.AccessEntry(None, "view", access)
+                        )
 
                 for current_access in current_access_entries:
                     if current_access.entity_type == "view":
@@ -3308,6 +3525,20 @@ class ViewCompiler(object):
                             in managed_by_view_compiler[
                                 current_access.entity_id["projectId"]
                             ]
+                        ):
+                            continue
+                    elif (
+                        use_authorised_datasets
+                        and current_access.entity_type == "dataset"
+                        and isinstance(current_access.entity_id, dict)
+                    ):
+                        dataset_ref = current_access.entity_id.get("dataset", {})
+                        if (
+                            isinstance(dataset_ref, dict)
+                            and dataset_ref.get("projectId") in managed_by_view_compiler
+                            and dataset_ref.get("datasetId")
+                            in managed_by_view_compiler[dataset_ref.get("projectId")]
+                            and current_access.entity_id.get("targetTypes") == ["VIEWS"]
                         ):
                             continue
                     new_access_entries.append(current_access)
@@ -3787,6 +4018,7 @@ class MultiBQSyncCoordinator(object):
         query_cmek: Optional[List[str]] = None,
         src_policy_tags: Optional[List[str]] = [],
         dst_policy_tags: Optional[List[str]] = [],
+        skip_linked_datasets: bool = True,
     ) -> None:
         if copy_types is None:
             copy_types = ["TABLE", "VIEW", "ROUTINE", "MODEL", "MATERIALIZEDVIEW"]
@@ -3847,6 +4079,7 @@ class MultiBQSyncCoordinator(object):
                 query_cmek=query_cmek,
                 src_policy_tags=src_policy_tags,
                 dst_policy_tags=dst_policy_tags,
+                skip_linked_datasets=skip_linked_datasets,
             )
             self.__copy_drivers.append(copy_driver)
 
@@ -3889,7 +4122,9 @@ class MultiBQSyncCoordinator(object):
 
     @property
     def sync_time_seconds(self):
-        return (self.end_time - self.start_time).seconds
+        if self.start_time is None or self.end_time is None:
+            return 0
+        return (self.end_time - self.start_time).total_seconds()
 
     @property
     def logger(self):
@@ -4230,45 +4465,102 @@ class MultiBQSyncCoordinator(object):
                 round(self.bytes_copied / (1024 * 1024 * 1024), 2)
             )
         )
-        self.logger.info(
-            "Sync Duration {}".format(str(self.end_time - self.start_time))
-        )
-        self.logger.info(
-            "Rows per Second {:1,.2f}".format(
-                round(self.rows_synced / self.sync_time_seconds, 2)
+        if self.end_time is not None and self.start_time is not None:
+            self.logger.info(
+                "Sync Duration {}".format(str(self.end_time - self.start_time))
             )
-        )
-        self.logger.info(
-            "Cross Region (Network) {:1,.3f} Mbs".format(
-                round(
-                    ((self.bytes_copied_across_region * 8.0) / (1024 * 1024))
-                    / self.sync_time_seconds,
-                    3,
+        elapsed_seconds = self.sync_time_seconds
+        if elapsed_seconds:
+            self.logger.info(
+                "Rows per Second {:1,.2f}".format(
+                    round(self.rows_synced / elapsed_seconds, 2)
                 )
             )
-        )
-        self.logger.info(
-            "Cross Region (Big Query Uncompressed Data) {:1,.3f} Mbs".format(
-                round(
-                    ((self.bytes_copied * 8.0) / (1024 * 1024))
-                    / self.sync_time_seconds,
-                    3,
+            self.logger.info(
+                "Cross Region (Network) {:1,.3f} Mbs".format(
+                    round(
+                        ((self.bytes_copied_across_region * 8.0) / (1024 * 1024))
+                        / elapsed_seconds,
+                        3,
+                    )
                 )
             )
-        )
+            self.logger.info(
+                "Cross Region (Big Query Uncompressed Data) {:1,.3f} Mbs".format(
+                    round(
+                        ((self.bytes_copied * 8.0) / (1024 * 1024)) / elapsed_seconds,
+                        3,
+                    )
+                )
+            )
         self.logger.info("Speed up {:1,.2f}".format(round(speed_up, 2)))
         if self.cloud_logging_and_monitoring:
             pass
 
+    def _remap_ref_project_dataset(self, project_id: str, dataset_id: str):
+        for numproj, src_proj_dataset in enumerate(self.__src_ref_project_datasets):
+            dst_proj_dataset = self.__dst_ref_project_datasets[numproj]
+            src_proj, src_ds = src_proj_dataset.split(".")
+            dst_proj, dst_ds = dst_proj_dataset.split(".")
+            if project_id == src_proj and dataset_id == src_ds:
+                return dst_proj, dst_ds
+        return project_id, dataset_id
+
     def create_access_view(self, entity_id):
-        access = None
-
+        new_entity_id = copy.deepcopy(entity_id)
         for copy_driver in self.__copy_drivers:
-            if access is not None:
-                entity_id = access.entity_id
-            access = copy_driver.real_create_access_view(entity_id)
+            if (
+                new_entity_id["projectId"] == copy_driver.source_project
+                and new_entity_id["datasetId"] == copy_driver.source_dataset
+            ):
+                return copy_driver.real_create_access_view(new_entity_id)
 
-        return access
+        new_entity_id["projectId"], new_entity_id["datasetId"] = (
+            self._remap_ref_project_dataset(
+                new_entity_id["projectId"], new_entity_id["datasetId"]
+            )
+        )
+        return bigquery.AccessEntry(None, "view", new_entity_id)
+
+    def create_access_routine(self, entity_id):
+        new_entity_id = copy.deepcopy(entity_id)
+        for copy_driver in self.__copy_drivers:
+            if (
+                new_entity_id["projectId"] == copy_driver.source_project
+                and new_entity_id["datasetId"] == copy_driver.source_dataset
+            ):
+                return copy_driver.real_create_access_routine(new_entity_id)
+
+        new_entity_id["projectId"], new_entity_id["datasetId"] = (
+            self._remap_ref_project_dataset(
+                new_entity_id["projectId"], new_entity_id["datasetId"]
+            )
+        )
+        return bigquery.AccessEntry(None, "routine", new_entity_id)
+
+    def create_access_dataset(self, entity_id):
+        new_entity_id = copy.deepcopy(entity_id)
+        dataset_ref = (
+            new_entity_id.get("dataset") if isinstance(new_entity_id, dict) else None
+        )
+        if (
+            isinstance(dataset_ref, dict)
+            and "projectId" in dataset_ref
+            and "datasetId" in dataset_ref
+        ):
+            for copy_driver in self.__copy_drivers:
+                if (
+                    dataset_ref["projectId"] == copy_driver.source_project
+                    and dataset_ref["datasetId"] == copy_driver.source_dataset
+                ):
+                    return copy_driver.real_create_access_dataset(new_entity_id)
+
+            dataset_ref["projectId"], dataset_ref["datasetId"] = (
+                self._remap_ref_project_dataset(
+                    dataset_ref["projectId"], dataset_ref["datasetId"]
+                )
+            )
+        return bigquery.AccessEntry(None, "dataset", new_entity_id)
 
     def update_source_view_definition(self, view_definition, use_standard_sql):
         # handle projects and dasets in the copy
@@ -4328,6 +4620,7 @@ class MultiBQSyncDriver(DefaultBQSyncDriver):
         query_cmek: Optional[List[str]] = None,
         src_policy_tags: Optional[List[str]] = [],
         dst_policy_tags: Optional[List[str]] = [],
+        skip_linked_datasets: bool = True,
     ) -> None:
         DefaultBQSyncDriver.__init__(
             self,
@@ -4351,6 +4644,7 @@ class MultiBQSyncDriver(DefaultBQSyncDriver):
             query_cmek=query_cmek,
             src_policy_tags=src_policy_tags,
             dst_policy_tags=dst_policy_tags,
+            skip_linked_datasets=skip_linked_datasets,
         )
         self.__coordinater = coordinator
         self._cache = None
@@ -4410,17 +4704,74 @@ class MultiBQSyncDriver(DefaultBQSyncDriver):
         ...     'tableId': 'my_table'
         ... }
         """
+        new_entity_id = copy.deepcopy(entity_id)
         if (
-            entity_id["projectId"] == self.source_project
-            and entity_id["datasetId"] == self.source_dataset
+            new_entity_id["projectId"] == self.source_project
+            and new_entity_id["datasetId"] == self.source_dataset
         ):
-            entity_id["projectId"] = self.destination_project
-            entity_id["datasetId"] = self.destination_dataset
+            new_entity_id["projectId"] = self.destination_project
+            new_entity_id["datasetId"] = self.destination_dataset
 
-        return bigquery.AccessEntry(None, "view", entity_id)
+        return bigquery.AccessEntry(None, "view", new_entity_id)
 
     def create_access_view(self, entity_id):
         return self.coordinater.create_access_view(entity_id)
+
+    def real_create_access_routine(self, entity_id):
+        """
+        Convert an old authorised routine
+        to a new one i.e. change project id and dataset id
+
+        :param entity_id:
+        :return: a routine AccessEntry {
+        ...     'projectId': 'my-project',
+        ...     'datasetId': 'my_dataset',
+        ...     'routineId': 'my_routine'
+        ... }
+        """
+        new_entity_id = copy.deepcopy(entity_id)
+        if (
+            new_entity_id["projectId"] == self.source_project
+            and new_entity_id["datasetId"] == self.source_dataset
+        ):
+            new_entity_id["projectId"] = self.destination_project
+            new_entity_id["datasetId"] = self.destination_dataset
+
+        return bigquery.AccessEntry(None, "routine", new_entity_id)
+
+    def create_access_routine(self, entity_id):
+        return self.coordinater.create_access_routine(entity_id)
+
+    def real_create_access_dataset(self, entity_id):
+        """
+        Convert an old authorised dataset
+        to a new one i.e. change project id and dataset id
+
+        :param entity_id:
+        :return: a dataset AccessEntry {
+        ...     'dataset': {
+        ...         'projectId': 'my-project',
+        ...         'datasetId': 'my_dataset'
+        ...     },
+        ...     'targetTypes': ['VIEWS']
+        ... }
+        """
+        new_entity_id = copy.deepcopy(entity_id)
+        dataset_ref = (
+            new_entity_id.get("dataset") if isinstance(new_entity_id, dict) else None
+        )
+        if (
+            isinstance(dataset_ref, dict)
+            and dataset_ref.get("projectId") == self.source_project
+            and dataset_ref.get("datasetId") == self.source_dataset
+        ):
+            dataset_ref["projectId"] = self.destination_project
+            dataset_ref["datasetId"] = self.destination_dataset
+
+        return bigquery.AccessEntry(None, "dataset", new_entity_id)
+
+    def create_access_dataset(self, entity_id):
+        return self.coordinater.create_access_dataset(entity_id)
 
     def update_source_view_definition(self, view_definition, use_standard_sql):
         view_defintion = self.coordinater.update_source_view_definition(
@@ -6138,6 +6489,42 @@ def sync_bq_datset(
         "Copy driver has to be a subclass of DefaultCopy " "Driver"
     )
     copy_driver.start_sync()
+
+    if copy_driver.is_destination_linked_dataset:
+        copy_driver.get_logger().warning(
+            "Destination dataset {}.{} is a linked dataset (read-only){}; "
+            "skipping sync".format(
+                copy_driver.destination_project,
+                copy_driver.destination_dataset,
+                _format_linked_dataset_source(
+                    copy_driver.destination_linked_dataset_source
+                ),
+            )
+        )
+        copy_driver.end_sync()
+        return
+
+    if copy_driver.is_source_linked_dataset:
+        if copy_driver.skip_linked_datasets:
+            copy_driver.get_logger().warning(
+                "Source dataset {}.{} is a linked dataset{}; skipping sync".format(
+                    copy_driver.source_project,
+                    copy_driver.source_dataset,
+                    _format_linked_dataset_source(
+                        copy_driver.source_linked_dataset_source
+                    ),
+                )
+            )
+            copy_driver.end_sync()
+            return
+        copy_driver.get_logger().warning(
+            "Source dataset {}.{} is a linked dataset{}; proceeding with sync "
+            "(skip_linked_datasets=False)".format(
+                copy_driver.source_project,
+                copy_driver.source_dataset,
+                _format_linked_dataset_source(copy_driver.source_linked_dataset_source),
+            )
+        )
 
     # start by copying tables
     # start by copying structure and once aligned copy data
